@@ -1,98 +1,113 @@
-<p align="center">
-  <a href="http://nestjs.com/" target="blank"><img src="https://nestjs.com/img/logo-small.svg" width="120" alt="Nest Logo" /></a>
-</p>
+# Delivery Handoff Service
 
-[circleci-image]: https://img.shields.io/circleci/build/github/nestjs/nest/master?token=abc123def456
-[circleci-url]: https://circleci.com/gh/nestjs/nest
+Backend service for managing long-distance deliveries with multi-rider handoffs.
 
-  <p align="center">A progressive <a href="http://nodejs.org" target="_blank">Node.js</a> framework for building efficient and scalable server-side applications.</p>
-    <p align="center">
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/v/@nestjs/core.svg" alt="NPM Version" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/l/@nestjs/core.svg" alt="Package License" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/dm/@nestjs/common.svg" alt="NPM Downloads" /></a>
-<a href="https://circleci.com/gh/nestjs/nest" target="_blank"><img src="https://img.shields.io/circleci/build/github/nestjs/nest/master" alt="CircleCI" /></a>
-<a href="https://discord.gg/G7Qnnhy" target="_blank"><img src="https://img.shields.io/badge/discord-online-brightgreen.svg" alt="Discord"/></a>
-<a href="https://opencollective.com/nest#backer" target="_blank"><img src="https://opencollective.com/nest/backers/badge.svg" alt="Backers on Open Collective" /></a>
-<a href="https://opencollective.com/nest#sponsor" target="_blank"><img src="https://opencollective.com/nest/sponsors/badge.svg" alt="Sponsors on Open Collective" /></a>
-  <a href="https://paypal.me/kamilmysliwiec" target="_blank"><img src="https://img.shields.io/badge/Donate-PayPal-ff3f59.svg" alt="Donate us"/></a>
-    <a href="https://opencollective.com/nest#sponsor"  target="_blank"><img src="https://img.shields.io/badge/Support%20us-Open%20Collective-41B883.svg" alt="Support us"></a>
-  <a href="https://twitter.com/nestframework" target="_blank"><img src="https://img.shields.io/twitter/follow/nestframework.svg?style=social&label=Follow" alt="Follow us on Twitter"></a>
-</p>
-  <!--[![Backers on Open Collective](https://opencollective.com/nest/backers/badge.svg)](https://opencollective.com/nest#backer)
-  [![Sponsors on Open Collective](https://opencollective.com/nest/sponsors/badge.svg)](https://opencollective.com/nest#sponsor)-->
-
-## Description
-
-[Nest](https://github.com/nestjs/nest) framework TypeScript starter repository.
-
-## Project setup
+## Setup
 
 ```bash
-$ yarn install
+# copy env file
+cp .env.example .env
+
+# start postgres
+docker-compose up -d
+
+# install deps and run
+yarn install
+yarn start:dev
 ```
 
-## Compile and run the project
+The app runs on `http://localhost:3000`. Tables are auto-created on first run.
 
-```bash
-# development
-$ yarn run start
+## API Endpoints
 
-# watch mode
-$ yarn run start:dev
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| POST | `/users` | Create user or rider |
+| POST | `/orders` | Create order (user only) |
+| POST | `/orders/:id/start` | Rider picks up order |
+| POST | `/orders/:id/finish` | Rider completes segment |
 
-# production mode
-$ yarn run start:prod
+## Long-Distance Handoff
+
+For deliveries spanning large distances, a single rider can't always complete the full journey. The system allows multiple riders to handle an order in sequence:
+
+```
+Origin ──[Rider A]──> Handoff Point ──[Rider B]──> Destination
 ```
 
-## Run tests
+**How it works:**
 
-```bash
-# unit tests
-$ yarn run test
+1. User creates an order → status becomes `PENDING`
+2. Rider A calls `/start` → status becomes `IN_PROGRESS`, a segment record is created
+3. Rider A calls `/finish` with `complete: false` → status goes back to `PENDING`
+4. Rider B calls `/start` → new segment, status `IN_PROGRESS` again
+5. Rider B calls `/finish` with `complete: true` → status `COMPLETED`
 
-# e2e tests
-$ yarn run test:e2e
+Each segment tracks which rider handled it, when they started, and when they finished. This gives full visibility into the delivery chain.
 
-# test coverage
-$ yarn run test:cov
+## Handling Concurrent Requests
+
+The main race condition: two riders calling `/start` at the same time on the same order.
+
+**Solution:** Pessimistic locking with `SELECT FOR UPDATE`
+
+```typescript
+const order = await manager.findOne(Order, {
+  where: { id },
+  lock: { mode: 'pessimistic_write' },
+});
 ```
 
-## Deployment
+When Rider A's request acquires the lock, Rider B's request blocks until the transaction commits. By then, the order status is `IN_PROGRESS` and Rider B gets a 409 Conflict.
 
-When you're ready to deploy your NestJS application to production, there are some key steps you can take to ensure it runs as efficiently as possible. Check out the [deployment documentation](https://docs.nestjs.com/deployment) for more information.
+The version column adds a second layer - if somehow two transactions read the same state, the second `UPDATE` fails due to version mismatch.
 
-If you are looking for a cloud-based platform to deploy your NestJS application, check out [Mau](https://mau.nestjs.com), our official platform for deploying NestJS applications on AWS. Mau makes deployment straightforward and fast, requiring just a few simple steps:
+## Duplicate Request Tolerance
 
-```bash
-$ yarn install -g @nestjs/mau
-$ mau deploy
+Network issues can cause clients to retry. The same rider hitting `/start` twice shouldn't create duplicate segments.
+
+**How we handle it:**
+
+Before creating a new segment, we check if this rider already has an active (unfinished) segment on this order:
+
+```typescript
+if (order.status === OrderStatus.IN_PROGRESS && order.currentRiderId === riderId) {
+  const existingSegment = await manager.findOne(OrderSegment, {
+    where: { orderId: id, riderId, finishedAt: null },
+  });
+  if (existingSegment) {
+    return { order, segment: existingSegment }; // idempotent response
+  }
+}
 ```
 
-With Mau, you can deploy your application in just a few clicks, allowing you to focus on building features rather than managing infrastructure.
+Same logic for `/finish` - if the rider's segment is already marked finished, we return success with the existing data instead of throwing an error.
 
-## Resources
+## Out-of-Order Request Handling
 
-Check out a few resources that may come in handy when working with NestJS:
+What if `/finish` arrives before `/start` due to network delays?
 
-- Visit the [NestJS Documentation](https://docs.nestjs.com) to learn more about the framework.
-- For questions and support, please visit our [Discord channel](https://discord.gg/G7Qnnhy).
-- To dive deeper and get more hands-on experience, check out our official video [courses](https://courses.nestjs.com/).
-- Deploy your application to AWS with the help of [NestJS Mau](https://mau.nestjs.com) in just a few clicks.
-- Visualize your application graph and interact with the NestJS application in real-time using [NestJS Devtools](https://devtools.nestjs.com).
-- Need help with your project (part-time to full-time)? Check out our official [enterprise support](https://enterprise.nestjs.com).
-- To stay in the loop and get updates, follow us on [X](https://x.com/nestframework) and [LinkedIn](https://linkedin.com/company/nestjs).
-- Looking for a job, or have a job to offer? Check out our official [Jobs board](https://jobs.nestjs.com).
+The system rejects it. You can't finish work you haven't started:
 
-## Support
+```typescript
+const activeSegment = await manager.findOne(OrderSegment, {
+  where: { orderId: id, riderId, finishedAt: null },
+});
 
-Nest is an MIT-licensed open source project. It can grow thanks to the sponsors and support by the amazing backers. If you'd like to join them, please [read more here](https://docs.nestjs.com/support).
+if (!activeSegment) {
+  throw new BadRequestException(`Rider ${riderId} has not started work on order ${id}`);
+}
+```
 
-## Stay in touch
+This is intentional - we require explicit state transitions. The client should retry the `/start` first, then `/finish`.
 
-- Author - [Kamil Myśliwiec](https://twitter.com/kammysliwiec)
-- Website - [https://nestjs.com](https://nestjs.com/)
-- Twitter - [@nestframework](https://twitter.com/nestframework)
+## Assumptions
 
-## License
+- Rider apps will retry failed requests (standard mobile behavior)
+- We don't need to know upfront how many riders will handle an order
+- A rider can only work on one order segment at a time per order
+- Handoff locations are handled externally (out of scope)
 
-Nest is [MIT licensed](https://github.com/nestjs/nest/blob/master/LICENSE).
+## Testing
+
+Use `api.http` with VS Code REST Client extension. The file has a complete flow from user creation through multi-rider handoff.

@@ -1,0 +1,158 @@
+@baseUrl = http://localhost:3000
+@userId = e679709e-eece-40fd-8527-28c1446a3336
+@rider1Id = 1da01b22-34c6-4ade-8737-ae2ef549408f
+@rider2Id = 8e3af1b4-10fb-457e-9f7c-118f71640498
+
+@orderId = be2814fa-1945-48c2-a5d5-8e1d17c3553d
+
+### Health check
+GET {{baseUrl}}
+
+### ===== STEP 1: CREATE USERS =====
+
+### Create a regular user (can create orders)
+POST {{baseUrl}}/users
+Content-Type: application/json
+
+{
+  "name": "Mary Customer",
+  "userType": "USER"
+}
+
+### Create Rider 1 (handles first leg)
+POST {{baseUrl}}/users
+Content-Type: application/json
+
+{
+  "name": "John Rider",
+  "userType": "RIDER"
+}
+
+### Create Rider 2 (handles second leg - handoff)
+POST {{baseUrl}}/users
+Content-Type: application/json
+
+{
+  "name": "Musa Rider",
+  "userType": "RIDER"
+}
+
+### Get all users
+GET {{baseUrl}}/users
+
+### ===== STEP 2: USER CREATES ORDER =====
+### Replace {{userId}} with the actual user ID from step 1
+
+### User creates a new order
+POST {{baseUrl}}/orders
+Content-Type: application/json
+
+{
+  "userId": "{{userId}}"
+}
+
+### Get all orders
+GET {{baseUrl}}/orders
+
+### Get specific order (replace with actual ID)
+GET {{baseUrl}}/orders/{{orderId}}
+
+### ===== STEP 3: LONG-DISTANCE DELIVERY HANDOFF FLOW =====
+### Replace {{orderId}}, {{rider1Id}}, {{rider2Id}} with actual IDs
+
+### Rider 1 starts work on order (picks up from origin)
+POST {{baseUrl}}/orders/{{orderId}}/start
+Content-Type: application/json
+
+{
+  "riderId": "{{rider1Id}}"
+}
+
+### Rider 1 finishes their leg (handoff - NOT complete)
+POST {{baseUrl}}/orders/{{orderId}}/finish
+Content-Type: application/json
+
+{
+  "riderId": "{{rider1Id}}",
+  "complete": false
+}
+
+### Check order status (should be PENDING, ready for next rider)
+GET {{baseUrl}}/orders/{{orderId}}
+
+### Rider 2 starts work (picks up from handoff point)
+POST {{baseUrl}}/orders/{{orderId}}/start
+Content-Type: application/json
+
+{
+  "riderId": "{{rider2Id}}"
+}
+
+### Rider 2 completes the delivery (final leg)
+POST {{baseUrl}}/orders/{{orderId}}/finish
+Content-Type: application/json
+
+{
+  "riderId": "{{rider2Id}}",
+  "complete": true
+}
+
+### Check final order status (should be COMPLETED with 2 segments)
+GET {{baseUrl}}/orders/{{orderId}}
+
+### ===== ERROR CASES: USER TYPE VALIDATION =====
+
+### Error: Rider tries to create order (should fail with 403)
+POST {{baseUrl}}/orders
+Content-Type: application/json
+
+{
+  "userId": "{{rider1Id}}"
+}
+
+### Error: User tries to start work on order (should fail with 403)
+POST {{baseUrl}}/orders/{{orderId}}/start
+Content-Type: application/json
+
+{
+  "riderId": "{{userId}}"
+}
+
+### ===== CONCURRENCY TESTS =====
+
+### Test: Two riders trying to start same order (second should fail with 409)
+POST {{baseUrl}}/orders/{{orderId}}/start
+Content-Type: application/json
+
+{
+  "riderId": "{{rider2Id}}"
+}
+
+### ===== IDEMPOTENCY TESTS =====
+
+### Test: Same rider starting twice (should return same result)
+# Run the same start request twice - second call succeeds idempotently
+
+### Test: Same rider finishing twice (should return same result)
+# Run the same finish request twice - second call succeeds idempotently
+
+### ===== OTHER ERROR CASES =====
+
+### Error: Finish without starting (should fail with 400)
+POST {{baseUrl}}/orders/{{orderId}}/finish
+Content-Type: application/json
+
+{
+  "riderId": "{{rider2Id}}"
+}
+
+### Error: Non-existent order
+GET {{baseUrl}}/orders/00000000-0000-0000-0000-000000000000
+
+### Error: Non-existent user creating order
+POST {{baseUrl}}/orders
+Content-Type: application/json
+
+{
+  "userId": "00000000-0000-0000-0000-000000000000"
+}
